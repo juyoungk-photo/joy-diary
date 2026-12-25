@@ -4,9 +4,9 @@
 // "Joy Diary" (PUBLIC_TITLE). The real title arrives inside the encrypted
 // catalog and replaces it once the code opens it.
 //
-// One page: a lock screen, then home (newest day, days by month,
-// collections, photo albums), a list per day or collection, and a player
-// that plays a list through. The catalog arrives encrypted (crypto.js) and
+// One page: a lock screen, then every day as a grid of pictures beside an
+// index (years and months, collections, photo albums), a page per day or
+// collection, and a player that plays a list through. The catalog arrives encrypted (crypto.js) and
 // is opened with the family code. Albums the family adds themselves come
 // from a separate encrypted store (albums.js).
 //
@@ -79,15 +79,15 @@ function fmtDate(iso) {
   const [y, m, d] = iso.split('-').map(Number);
   const wd = WEEKDAYS[new Date(y, m - 1, d).getDay()];
   const year = y !== new Date().getFullYear() ? `${y}년 ` : '';
-  return `${year}${m}월 ${d}일 (${wd})`;
+  return `${year}${m}월 ${d}일 ${wd}요일`;
 }
-function fmtMonth(iso) {
-  const [y, m] = iso.split('-').map(Number);
-  return `${y}년 ${m}월`;
-}
-function fmtDuration(s) {
+/// The day alone, for the grid, where the year stands above.
+function fmtDay(iso) { return fmtDate(iso).replace(/^\d+년 /, ''); }
+/// 2026-09-26 → '2026-9', the key of a month in the index.
+function monthKey(iso) { return iso.split('-').slice(0, 2).map(Number).join('-'); }
+function fmtLength(s) {
   s = s || 0;
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  return [s >= 60 && `${Math.floor(s / 60)}분`, (s % 60 || !s) && `${s % 60}초`].filter(Boolean).join(' ');
 }
 function fmtTotal(ids) {
   const s = ids.reduce((sum, id) => sum + ((catalog.videos[id] || {}).duration || 0), 0);
@@ -95,16 +95,37 @@ function fmtTotal(ids) {
   return m < 1 ? '1분 미만' : `${m}분`;
 }
 
-function thumbURL(id, large) {
-  return `https://i.ytimg.com/vi/${encodeURIComponent(id)}/${large ? 'hqdefault' : 'mqdefault'}.jpg`;
-}
-function thumb(id, badge, large) {
-  return h('div', { class: 'thumb' },
-    h('img', { src: thumbURL(id, large), alt: '', loading: 'lazy', decoding: 'async' }),
-    badge);
+/// Titles are shown without their emoji: in a grid of many they are noise.
+/// Built with RegExp() so that a browser without \p{…} skips it instead of
+/// refusing the whole file.
+let emoji = null;
+try { emoji = new RegExp('[\\p{Extended_Pictographic}\\p{Emoji_Modifier}\\u{1F1E6}-\\u{1F1FF}\\u200d\\ufe0f]', 'gu'); } catch (e) {}
+function plain(title) {
+  const t = emoji ? title.replace(emoji, '').replace(/\s+/g, ' ').trim() : title;
+  // No line starts with the dot, or with only the number a title ends in.
+  return (t || title).replace(/ · /g, '\u00a0· ').replace(/ (\d{1,2})$/, '\u00a0$1');
 }
 
-const PLAY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l11-6.5a1 1 0 0 0 0-1.72l-11-6.5A1 1 0 0 0 8 5.5z"/></svg>';
+function thumbURL(id, size) {
+  return `https://i.ytimg.com/vi/${encodeURIComponent(id)}/${size}.jpg`;
+}
+/// `large` is the grid's picture. YouTube answers a size it does not have
+/// with a 120px grey one, so that falls back to the size every video has.
+function thumb(id, large) {
+  const img = h('img', { alt: '', loading: 'lazy', decoding: 'async' });
+  if (large) {
+    const fallback = () => { img.onload = img.onerror = null; img.src = thumbURL(id, 'hqdefault'); };
+    img.onload = () => { if (img.naturalWidth <= 120) fallback(); };
+    img.onerror = fallback;
+  }
+  img.src = thumbURL(id, large ? 'sddefault' : 'mqdefault');
+  return h('div', { class: 'thumb' }, img);
+}
+
+const PLAY_SVG = '<svg viewBox="0 0 14 16" aria-hidden="true"><path d="M0 0v16l14-8z"/></svg>';
+const CLOSE_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg>';
+const CHEVRON_SVG = '<svg viewBox="0 0 10 18" aria-hidden="true"><path d="m1 1 8 8-8 8"/></svg>';
+const BACK_SVG = '<svg viewBox="0 0 10 18" aria-hidden="true"><path d="M9 1 1 9l8 8"/></svg>';
 
 // MARK: - Boot and lock
 
@@ -229,29 +250,44 @@ function renderOffline() {
 async function start(code) {
   FocusPlayer.preload();
   window.addEventListener('popstate', onPopState);
+  window.addEventListener('scroll', markMonth, { passive: true });
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   const config = await configPromise;
   albumStore = createAlbumStore(config && config.albumStore, code);
   route();
   loadFamilyAlbums();
 }
 
-// MARK: - Routing (?e=<event> | ?c=<collection>; the #code stays put)
+// MARK: - Routing (?e=<event> | ?c=<collection> | ?p=<post> | ?v=albums|posts;
+// the #code stays put)
+
+const scrolls = {};        // where each screen was left, by its address
 
 function go(params) {
   const qs = new URLSearchParams(params).toString();
-  history.pushState({ app: true }, '', location.pathname + (qs ? '?' + qs : '') + location.hash);
+  scrolls[shownRoute] = window.scrollY;
+  history.pushState({ app: true, from: shownRoute }, '', location.pathname + (qs ? '?' + qs : '') + location.hash);
   route();
   window.scrollTo(0, 0);
 }
 
-function goBack() {
-  if (history.state && history.state.app) history.back();
-  else go({});
+/// Back to every day, where it was left if that is where this came from.
+function goHome() {
+  if (history.state && history.state.app && history.state.from === '') history.back();
+  else { go({}); window.scrollTo(0, scrolls[''] || 0); }
 }
 
 function onPopState() {
+  if (sheetEl && !(history.state && history.state.sheet)) dropSheet();
   if (player.open && !(history.state && history.state.player)) player.close();
-  route();
+  if (location.search !== shownRoute) {
+    scrolls[shownRoute] = window.scrollY;
+    route();
+    window.scrollTo(0, scrolls[shownRoute] || 0);
+  }
+  const then = afterBack;
+  afterBack = null;
+  if (then) then();
 }
 
 function route() {
@@ -259,85 +295,203 @@ function route() {
   const key = location.search;
   if (key === shownRoute) return; // e.g. the player closed over the same list
   shownRoute = key;
+  albumsEl = null;
 
   const event = p.get('e') && catalog.events.find(e => e.id === p.get('e'));
-  if (event) return renderList(event.title, fmtDate(event.date), event.videos, false);
+  if (event) markSeen(event);
+  if (event) {
+    // Days run newest first, so the one after this in the list is the day before.
+    const older = catalog.events[catalog.events.indexOf(event) + 1];
+    return renderList(event.title, fmtDate(event.date), event.videos,
+      { month: monthKey(event.date), posts: postsOn(event.date), older });
+  }
+  const post = p.get('p') && posts().find(x => x.id === p.get('p'));
+  if (post) return renderPost(post);
   const col = p.get('c') && catalog.collections.find(c => c.id === p.get('c'));
-  if (col) return renderList(col.title, null, col.videos, true);
+  if (col) return renderList(col.title, null, col.videos, { nav: col.id, showDates: true });
+  if (p.get('v') === 'albums' && hasAlbums()) return renderAlbums();
+  if (p.get('v') === 'posts' && posts().length) return renderPosts();
   renderHome();
 }
 
-// MARK: - Home
+// MARK: - The index beside every screen
+//
+// On an iPad or a computer it is a column that stays put. On a phone the
+// title goes on top, the lists after the page, and the months are left out
+// (styles.css).
+
+const RECENT_YEARS = 2;
+
+/// The years and their months. Beside the page, years past the newest few
+/// fold behind 이전 해; in a phone's sheet (`all`) every one is open.
+function yearsNav(all) {
+  const years = {};
+  for (const e of catalog.events) {
+    const [y, m] = monthKey(e.date).split('-');
+    (years[y] = years[y] || {})[m] = true;
+  }
+  const names = Object.keys(years).sort().reverse();
+  const pick = (target) => afterClosing(() => jumpTo(target));
+  const nav = h('nav', { class: 'years', 'aria-label': '날짜' },
+    names.map((y, n) => h('div', { class: 'year' + (!all && n >= RECENT_YEARS ? ' old' : ''), 'data-year': y },
+      h('button', { class: 'year-btn', type: 'button', onclick: () => pick(y) }, `${y}년`),
+      h('div', { class: 'months' }, Array.from({ length: 12 }, (_, i) =>
+        h('button', {
+          type: 'button', 'data-month': `${y}-${i + 1}`, disabled: !years[y][i + 1],
+          'aria-label': `${y}년 ${i + 1}월`, onclick: () => pick(`${y}-${i + 1}`),
+        }, all ? `${i + 1}월` : i + 1))))),
+    !all && names.length > RECENT_YEARS && h('button', {
+      class: 'older-btn', type: 'button', onclick: () => nav.classList.add('all'),
+    }, '이전 해 보기'));
+  return nav;
+}
+
+function listsNav(current) {
+  const item = (id, label, params) => h('button', {
+    type: 'button', 'aria-current': current === id && 'page', onclick: () => afterClosing(() => go(params)),
+  }, label);
+  return h('nav', { class: 'lists', 'aria-label': '모아 보기' },
+    // The year collections hold what the years already show.
+    catalog.collections.filter(c => c.kind !== 'year').map(c => item(c.id, plain(c.title), { c: c.id })),
+    posts().length > 0 && item('posts', '기록', { v: 'posts' }),
+    hasAlbums() && item('albums', '사진 앨범', { v: 'albums' }),
+    h('button', { class: 'help-item', type: 'button', onclick: () => afterClosing(openHelp) }, '도움말'));
+}
+
+/// A phone has no room for the index: two buttons open it as sheets.
+function finder() {
+  const open = (title, nav) => openSheet(h('div', { class: 'panel index-panel', role: 'dialog', 'aria-label': title },
+    h('h2', null, title), nav));
+  return h('div', { class: 'finder' },
+    h('button', { type: 'button', onclick: () => open('날짜로 찾기', yearsNav(true)) }, '날짜로 찾기'),
+    h('button', { type: 'button', onclick: () => open('모아 보기', listsNav(null)) }, '모아 보기'));
+}
+
+/// Puts a screen up: the index, then its own content. `current` marks where
+/// in the index this is: { month: '2026-9' } or { nav: <collection id | view> }.
+function shell(current, ...content) {
+  mount(h('div', { class: 'shell' },
+    h('div', { class: 'side' },
+      h('header', { class: 'brand' },
+        h('h1', null, catalog.title),
+        h('button', { class: 'help-btn', type: 'button', onclick: openHelp }, '도움말')),
+      yearsNav(false),
+      listsNav(current.nav)),
+    shownRoute === '' && finder(),
+    h('main', { class: 'page' }, content)));
+  setMonth(current.month || null);
+}
+
+/// Opens the month's year in the index and marks the month. With none, the
+/// newest year stays open and nothing is marked.
+function setMonth(key) {
+  const years = app.querySelectorAll('.year');
+  const open = key ? key.split('-')[0] : years.length && years[0].getAttribute('data-year');
+  for (const y of years) y.classList.toggle('open', y.getAttribute('data-year') === open);
+  for (const b of app.querySelectorAll('[data-month]')) {
+    if (b.getAttribute('data-month') === key) b.setAttribute('aria-current', 'true');
+    else b.removeAttribute('aria-current');
+  }
+}
+
+let pickedMonth = null;    // the month last tapped; its days stand out until another is
+
+/// The page may have nowhere to scroll, and a row can hold several months,
+/// so the tapped month's dates change colour as well.
+function pickMonth(key) {
+  pickedMonth = key;
+  for (const day of app.querySelectorAll('[data-day]')) {
+    day.classList.toggle('picked', day.getAttribute('data-day') === key);
+  }
+}
+
+let heldUntil = 0;         // a tapped month stays marked while the page settles
+
+/// While every day is on screen, marks the month of the top row. A row can
+/// hold several months; one already marked there (a tapped one) keeps the mark.
+function markMonth() {
+  if (shownRoute !== '' || Date.now() < heldUntil) return;
+  let top = null, first = null;
+  for (const day of app.querySelectorAll('[data-day]')) {
+    const box = day.getBoundingClientRect();
+    if (top == null) {
+      if (box.bottom <= 90) continue;
+      top = box.top;
+      first = day.getAttribute('data-day');
+    }
+    if (box.top > top) break;
+    const button = app.querySelector(`[data-month="${day.getAttribute('data-day')}"]`);
+    if (button && button.hasAttribute('aria-current')) return;
+  }
+  if (first) setMonth(first);
+}
+
+/// `target` is a month ('2026-9') or a whole year ('2026').
+function jumpTo(target) {
+  if (shownRoute !== '') go({});
+  const isYear = target.indexOf('-') < 0;
+  const day = Array.from(app.querySelectorAll('[data-day]')).find(el => {
+    const key = el.getAttribute('data-day');
+    return isYear ? key.split('-')[0] === target : key === target;
+  });
+  if (!day) return;
+  pickMonth(isYear ? null : target);
+  const before = day.previousElementSibling;
+  heldUntil = Date.now() + 300;
+  (before && before.tagName === 'H2' ? before : day).scrollIntoView();
+  setMonth(day.getAttribute('data-day'));
+}
+
+// MARK: - What is new
+//
+// A day is new for NEW_DAYS after its latest upload, until it is opened on
+// this device. More videos put into it later make it new again.
+
+const SEEN_KEY = 'familyhub.seen';   // { <event id>: <latest upload seen> }
+const NEW_DAYS = 30;
+
+function seen() {
+  try { return JSON.parse(stored(SEEN_KEY)) || {}; } catch (e) { return {}; }
+}
+
+/// The day the event's latest video went up, or '' in a catalog without them.
+function latestUpload(event) {
+  return event.videos.reduce((latest, id) => {
+    const added = (catalog.videos[id] || {}).added || '';
+    return added > latest ? added : latest;
+  }, '');
+}
+
+function isNew(event) {
+  const latest = latestUpload(event);
+  if (!latest || latest <= (seen()[event.id] || '')) return false;
+  return Date.now() - new Date(latest + 'T00:00:00Z').getTime() < NEW_DAYS * 864e5;
+}
+
+function markSeen(event) {
+  if (!isNew(event)) return;
+  const all = seen();
+  all[event.id] = latestUpload(event);
+  store(SEEN_KEY, JSON.stringify(all));
+}
+
+// MARK: - Every day
 
 function renderHome() {
-  const c = catalog;
-  document.title = c.title;
-  const [latest, ...older] = c.events;
-  const covers = collectionCovers(c.collections, latest ? [latest.videos[0]] : []);
-
-  mount(h('div', { class: 'wrap' },
-    h('header', { class: 'top' },
-      h('div', null,
-        h('h1', null, c.title),
-        c.subtitle && h('p', { class: 'sub' }, c.subtitle)),
-      h('button', { class: 'help-btn', type: 'button', onclick: openHelp }, '도움말')),
-
-    latest && heroCard(latest),
-
-    older.length > 0 && [h('h2', { class: 'section' }, '날짜별 영상'), eventRows(older)],
-
-    c.collections.length > 0 && [
-      h('h2', { class: 'section' }, '모아보기'),
-      h('div', { class: 'tiles' }, c.collections.map((col, i) =>
-        h('button', { class: 'tile', type: 'button', onclick: () => go({ c: col.id }) },
-          thumb(covers[i]),
-          h('div', { class: 'name' }, col.title),
-          h('div', { class: 'info' }, `영상 ${col.videos.length}개`)))),
-    ],
-
-    albumSection(),
-
-    footer()));
-}
-
-/// A different picture on each tile where the lists allow it — 2026, 교회
-/// and 모든 영상 all start with the same newest clip.
-function collectionCovers(collections, alreadyShown) {
-  const used = new Set(alreadyShown);
-  return collections.map(col => {
-    const pick = col.videos.find(id => !used.has(id)) || col.videos[0];
-    used.add(pick);
-    return pick;
+  document.title = catalog.title;
+  const cells = [];
+  let year = null;
+  catalog.events.forEach((e) => {
+    const y = e.date.slice(0, 4);
+    if (y !== year) { year = y; cells.push(h('h2', { class: 'year-head' }, `${y}년`)); }
+    const month = monthKey(e.date);
+    cells.push(h('button', { class: 'cell' + (month === pickedMonth ? ' picked' : ''), type: 'button', 'data-day': month, onclick: () => go({ e: e.id }) },
+      thumb(e.cover || e.videos[0], true),
+      h('div', { class: 'when' }, isNew(e) && h('b', null, '새 영상'), fmtDay(e.date)),
+      h('div', { class: 'title' }, plain(e.title))));
   });
-}
-
-function heroCard(event) {
-  return h('button', {
-    class: 'hero', type: 'button',
-    onclick: () => player.play(event.videos, 0),
-  },
-    h('div', { class: 'thumb' },
-      h('img', { src: thumbURL(event.videos[0], true), alt: '', decoding: 'async' }),
-      h('div', { class: 'play' }, h('span', { svg: PLAY_SVG }))),
-    h('div', { class: 'meta' },
-      h('div', { class: 'label' }, '새로 올라온 영상 · ' + fmtDate(event.date)),
-      h('div', { class: 'title' }, event.title),
-      h('div', { class: 'info' }, `영상 ${event.videos.length}개 · ${fmtTotal(event.videos)} · 누르면 차례로 나와요`)));
-}
-
-function eventRows(events) {
-  const out = [];
-  let month = null;
-  for (const e of events) {
-    const m = fmtMonth(e.date);
-    if (m !== month) { month = m; out.push(h('h3', { class: 'month' }, m)); }
-    out.push(h('button', { class: 'row', type: 'button', onclick: () => go({ e: e.id }) },
-      thumb(e.videos[0], h('span', { class: 'count' }, `${e.videos.length}개`)),
-      h('div', { class: 'text' },
-        h('div', { class: 'date' }, fmtDate(e.date)),
-        h('div', { class: 'title' }, e.title))));
-  }
-  return h('div', { class: 'rows' }, out);
+  shell({ month: pickedMonth || (catalog.events.length ? monthKey(catalog.events[0].date) : null) },
+    h('div', { class: 'grid' }, cells), footer());
 }
 
 function footer() {
@@ -347,9 +501,81 @@ function footer() {
   const showInstall = isMobile && !standalone;
   return h('p', { class: 'foot' },
     updated,
-    showInstall && updated && ' · ',
-    showInstall && h('a', { href: '#', onclick: (e) => { e.preventDefault(); openHelp(); } }, '홈 화면에 추가하는 방법'));
+    showInstall && h('button', { type: 'button', onclick: openHelp }, '홈 화면에 추가하는 방법'));
 }
+
+/// The top of every screen but the first.
+function pageHead(title, info, action) {
+  return [
+    h('button', { class: 'back', type: 'button', onclick: goHome }, h('span', { svg: BACK_SVG }), '처음 화면'),
+    h('div', { class: 'page-head' },
+      h('div', null,
+        h('h2', null, title),
+        info && h('p', { class: 'when' }, info)),
+      action),
+  ];
+}
+
+function playButton(label, ids, older) {
+  return h('button', { class: 'btn btn-primary', type: 'button', onclick: () => player.play(ids, 0, older) },
+    h('span', { class: 'play-icon', svg: PLAY_SVG }), label);
+}
+
+// MARK: - Sheets (help, albums)
+//
+// A sheet is a step in the history, like the player: the device's own back
+// closes it and nothing else.
+
+let sheetEl = null;
+let sheetClosed = null;
+let afterBack = null;      // what to do once a step back has happened
+
+/// `panel` is the sheet's content; `onClosed` runs however it is closed.
+function openSheet(panel, onClosed) {
+  const opener = document.activeElement;
+  panel.prepend(h('button', { class: 'sheet-close', type: 'button', 'aria-label': '닫기', onclick: closeSheet },
+    h('span', { svg: CLOSE_SVG })));
+  panel.setAttribute('aria-modal', 'true');
+  panel.tabIndex = -1;
+  sheetEl = h('div', { class: 'sheet', onclick: (e) => { if (e.target === sheetEl) closeSheet(); } }, panel);
+  sheetClosed = () => {
+    if (onClosed) onClosed();
+    if (opener && opener.focus) opener.focus({ preventScroll: true });
+  };
+  document.body.append(sheetEl);
+  document.body.style.overflow = 'hidden';
+  panel.focus({ preventScroll: true });
+  history.pushState({ app: true, sheet: true }, '', location.href);
+}
+
+function dropSheet() {
+  if (!sheetEl) return;
+  sheetEl.remove();
+  document.body.style.overflow = '';
+  const closed = sheetClosed;
+  sheetEl = sheetClosed = null;
+  closed();
+}
+
+/// Safe to call twice: only an open sheet steps back.
+function closeSheet() {
+  if (!sheetEl) return;
+  dropSheet();
+  if (history.state && history.state.sheet) history.back();
+}
+
+/// Runs `action` at once, or after the open sheet has stepped back: a new
+/// address pushed before that would be the one the step leaves.
+function afterClosing(action) {
+  if (!sheetEl) return action();
+  if (history.state && history.state.sheet) afterBack = action;
+  closeSheet();
+  if (!afterBack) action();
+}
+
+// iOS shows a button's pressed look only where something listens for touches.
+document.addEventListener('touchstart', () => {}, { passive: true });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
 
 // MARK: - Photo albums
 //
@@ -357,10 +583,14 @@ function footer() {
 // added, newest first. A device can take out the albums it added. Without
 // the store the section is the catalog's albums alone.
 
-function albumSection() {
-  albumsEl = h('section', { class: 'albums' });
+function hasAlbums() { return bakedAlbums().length > 0 || !!albumStore; }
+
+function renderAlbums() {
+  document.title = `사진 앨범 · ${catalog.title}`;
+  const section = h('section', { class: 'albums' });
+  shell({ nav: 'albums' }, pageHead('사진 앨범'), section);
+  albumsEl = section;
   fillAlbums();
-  return albumsEl;
 }
 
 function bakedAlbums() { return catalog.albums || []; }
@@ -375,10 +605,7 @@ function fillAlbums() {
   const baked = bakedAlbums();
   const added = addedAlbums();
   albumsEl.textContent = '';
-  albumsEl.hidden = !baked.length && !added.length && !albumStore;
-  if (albumsEl.hidden) return;
   fill(albumsEl,
-    h('h2', { class: 'section' }, '사진 앨범'),
     (baked.length > 0 || added.length > 0) && h('div', { class: 'rows' },
       baked.map(a => albumLink(a.title, a.note, a.url)),
       added.map(a => {
@@ -388,8 +615,8 @@ function fillAlbums() {
           h('button', { class: 'album-remove', type: 'button', 'aria-label': a.title + ' 빼기', onclick: () => confirmRemove(a) }, '빼기'));
       })),
     isApple && (baked.length > 0 || added.length > 0) &&
-      h('button', { class: 'btn btn-soft btn-block photos-app', type: 'button', onclick: openPhotosApp }, '사진 앱에서 보기'),
-    albumStore && h('button', { class: 'btn btn-soft btn-block add-album', type: 'button', onclick: openAddAlbum }, '+ 앨범 추가'));
+      h('button', { class: 'btn btn-soft photos-app', type: 'button', onclick: openPhotosApp }, '사진 앱에서 보기'),
+    albumStore && h('button', { class: 'btn btn-soft add-album', type: 'button', onclick: openAddAlbum }, '+ 앨범 추가'));
 }
 
 /// For family invited to a shared album as subscribers: the Photos app is
@@ -397,7 +624,7 @@ function fillAlbums() {
 /// album in Photos — `photos-redirect://` (undocumented, may stop working)
 /// opens the app at its start — so the sheet says where to go from there.
 function openPhotosApp() {
-  const close = () => { document.removeEventListener('visibilitychange', left); sheet.remove(); };
+  const close = closeSheet;
   const status = h('p', { class: 'error', role: 'status' });
   let leftApp = false;
   const left = () => { if (document.hidden) leftApp = true; };
@@ -413,8 +640,7 @@ function openPhotosApp() {
     }, 1800);
   };
 
-  const sheet = h('div', { class: 'sheet', onclick: (e) => { if (e.target === sheet) close(); } },
-    h('div', { class: 'panel', role: 'dialog', 'aria-label': '사진 앱에서 보기' },
+  const panel = h('div', { class: 'panel', role: 'dialog', 'aria-label': '사진 앱에서 보기' },
       h('h2', null, '사진 앱에서 보기'),
       h('ol', null,
         h('li', null, '아래 버튼을 누르면 사진 앱이 열려요.'),
@@ -424,17 +650,16 @@ function openPhotosApp() {
       status,
       h('div', { class: 'actions' },
         h('button', { class: 'btn btn-primary btn-block', type: 'button', onclick: open }, '사진 앱 열기'),
-        h('button', { class: 'btn btn-soft btn-block', type: 'button', onclick: close }, '닫기'))));
-  document.body.append(sheet);
+        h('button', { class: 'btn btn-soft btn-block', type: 'button', onclick: close }, '닫기')));
+  openSheet(panel, () => document.removeEventListener('visibilitychange', left));
 }
 
 function albumLink(title, note, url) {
   return h('a', { class: 'album', href: url, target: '_blank', rel: 'noopener' },
-    h('span', { class: 'icon', 'aria-hidden': 'true' }, '📷'),
     h('div', { class: 'text' },
       h('div', { class: 'name' }, title),
       note && h('div', { class: 'info' }, note)),
-    h('span', { class: 'go' }, '열기 ›'));
+    h('span', { class: 'chevron', svg: CHEVRON_SVG }));
 }
 
 function addedNote(a) {
@@ -465,7 +690,7 @@ function storeMessage(err) {
 }
 
 function openAddAlbum() {
-  const close = () => sheet.remove();
+  const close = closeSheet;
   const name = h('input', {
     type: 'text', id: 'album-name', maxlength: String(TITLE_MAX), autocomplete: 'off',
     enterkeyhint: 'next', placeholder: '예: 2026 가을 소풍',
@@ -520,8 +745,7 @@ function openAddAlbum() {
     loadFamilyAlbums();
   };
 
-  const sheet = h('div', { class: 'sheet', onclick: (e) => { if (e.target === sheet) close(); } },
-    h('form', { class: 'panel', role: 'dialog', 'aria-label': '사진 앨범 추가', onsubmit: submit, novalidate: true },
+  const panel = h('form', { class: 'panel', role: 'dialog', 'aria-label': '사진 앨범 추가', onsubmit: submit, novalidate: true },
       h('h2', null, '사진 앨범 추가'),
       h('p', { class: 'lead' }, "아이폰 공유 앨범의 '공개 웹사이트' 링크를 넣으면 가족 모두에게 보여요."),
       h('label', { class: 'field', for: 'album-name' }, '앨범 이름'),
@@ -538,13 +762,13 @@ function openAddAlbum() {
         h('li', null, "아이폰 '사진' 앱 → 앨범 → 공유 앨범에서 앨범을 여세요."),
         h('li', null, '위쪽의 사람 모양 버튼을 누르세요.'),
         h('li', null, "'공개 웹사이트'를 켜고 '링크 공유' → '복사'를 누르세요."),
-        h('li', null, "여기로 돌아와 '복사한 링크 붙여넣기'를 누르세요."))));
-  document.body.append(sheet);
+        h('li', null, "여기로 돌아와 '복사한 링크 붙여넣기'를 누르세요.")));
+  openSheet(panel);
   name.focus();
 }
 
 function confirmRemove(album) {
-  const close = () => sheet.remove();
+  const close = closeSheet;
   const error = h('p', { class: 'error', role: 'alert' });
   const removeBtn = h('button', {
     class: 'btn btn-primary btn-block', type: 'button',
@@ -566,40 +790,116 @@ function confirmRemove(album) {
     },
   }, '목록에서 빼기');
 
-  const sheet = h('div', { class: 'sheet', onclick: (e) => { if (e.target === sheet) close(); } },
-    h('div', { class: 'panel', role: 'dialog', 'aria-label': '앨범 빼기' },
+  const panel = h('div', { class: 'panel', role: 'dialog', 'aria-label': '앨범 빼기' },
       h('h2', null, `'${album.title}' 앨범을 목록에서 뺄까요?`),
       h('p', { class: 'lead' }, '아이폰에 있는 사진은 지워지지 않아요. 이 목록에서만 빠져요.'),
       error,
       h('div', { class: 'actions' },
         removeBtn,
-        h('button', { class: 'btn btn-soft btn-block', type: 'button', onclick: close }, '취소'))));
-  document.body.append(sheet);
+        h('button', { class: 'btn btn-soft btn-block', type: 'button', onclick: close }, '취소')));
+  openSheet(panel);
+}
+
+// MARK: - Posts
+//
+// Written in Photo Diary and published there; the build brings the published
+// ones in (tools/build_catalog.py → posts). A post shows on its day's event
+// page, in 기록, and on a page of its own.
+
+function posts() { return catalog.posts || []; }
+
+function postsOn(date) { return posts().filter(x => x.date === date); }
+
+function postHeading(post) {
+  return post.title || post.body.split('\n')[0];
+}
+
+function renderPosts() {
+  document.title = `기록 · ${catalog.title}`;
+  shell({ nav: 'posts' }, pageHead('기록', `글 ${posts().length}개`), postRows(posts()));
+}
+
+function postRows(list) {
+  return h('div', { class: 'rows' }, list.map(post =>
+    h('button', { class: 'row post-row', type: 'button', onclick: () => go({ p: post.id }) },
+      h('div', { class: 'text' },
+        h('div', { class: 'when' }, fmtDate(post.date)),
+        h('div', { class: 'title' }, postHeading(post)),
+        post.title && post.body && h('div', { class: 'info excerpt' }, post.body)))));
+}
+
+function postCard(post) {
+  return h('article', { class: 'post' },
+    post.title && h('h3', null, post.title),
+    post.body && h('p', { class: 'body' }, post.body));
+}
+
+function renderPost(post) {
+  const event = catalog.events.find(e => e.date === post.date);
+  const video = post.video && catalog.videos[post.video] ? post.video : null;
+  document.title = `${postHeading(post)} · ${catalog.title}`;
+  shell({ month: monthKey(post.date) },
+    pageHead(postHeading(post), fmtDate(post.date), video && playButton('영상 보기', [video])),
+    // Without a title of its own, the heading is the text's first line.
+    postCard({ body: post.title ? post.body : post.body.split('\n').slice(1).join('\n').trim() }),
+    event && h('button', { class: 'btn btn-soft', type: 'button', onclick: () => go({ e: event.id }) },
+      `이날 영상 ${event.videos.length}개 보기`));
 }
 
 // MARK: - A day or a collection
 
-function renderList(title, subtitle, ids, showDates) {
-  document.title = `${title} · ${catalog.title}`;
-  mount(h('div', { class: 'wrap' },
-    h('button', { class: 'back', type: 'button', onclick: goBack }, '‹ 처음으로'),
-    h('div', { class: 'list-head' },
-      h('h1', null, title),
-      h('p', { class: 'info' }, [subtitle, `영상 ${ids.length}개`, fmtTotal(ids)].filter(Boolean).join(' · '))),
-    h('button', { class: 'btn btn-primary btn-block', type: 'button', onclick: () => player.play(ids, 0) },
-      '▶ 처음부터 모두 보기'),
-    h('h2', { class: 'section' }, '하나씩 보기'),
-    videoRows(ids, showDates, (i) => player.play(ids, i))));
+/// `opts`: month or nav for the index, showDates, posts, and the older day
+/// to go on to.
+function renderList(title, date, ids, opts) {
+  document.title = `${plain(title)} · ${catalog.title}`;
+  shell(opts,
+    pageHead(plain(title), [date, `영상 ${ids.length}개`, fmtTotal(ids)].filter(Boolean).join(', '),
+      playButton(ids.length > 1 ? '처음부터 모두 보기' : '영상 보기', ids, opts.older)),
+    opts.posts && opts.posts.map(post => postCard(post)),
+    h('div', { class: 'grid' }, ids.map((id, i) => {
+      const v = catalog.videos[id];
+      return h('button', { class: 'cell', type: 'button', onclick: () => player.play(ids, i, opts.older) },
+        thumb(id, true),
+        // The length ends the first line: the date's, or else the title's.
+        h('div', { class: 'line' },
+          opts.showDates ? h('div', { class: 'when' }, fmtDate(v.date)) : h('div', { class: 'title' }, plain(v.title)),
+          h('div', { class: 'length' }, fmtLength(v.duration))),
+        opts.showDates && h('div', { class: 'title' }, plain(v.title)));
+    })),
+    opts.older && olderDay(opts.older));
+  foldLongPosts();
 }
 
-function videoRows(ids, showDates, onPick, current) {
+/// The way on from the end of a day, without going back to the first screen.
+function olderDay(event) {
+  return h('button', { class: 'older-day', type: 'button', onclick: () => go({ e: event.id }) },
+    thumb(event.cover || event.videos[0], true),
+    h('div', { class: 'text' },
+      h('div', { class: 'when' }, '지난 행사, ' + fmtDate(event.date)),
+      h('div', { class: 'title' }, plain(event.title))),
+    h('span', { class: 'chevron', svg: CHEVRON_SVG }));
+}
+
+/// On a day's page the videos should not start far down: a long post shows
+/// its first lines and opens on a tap.
+function foldLongPosts() {
+  for (const body of app.querySelectorAll('.post .body')) {
+    body.classList.add('folded');
+    if (body.scrollHeight <= body.clientHeight + 40) { body.classList.remove('folded'); continue; }
+    const more = h('button', { class: 'more-btn', type: 'button', onclick: () => { body.classList.remove('folded'); more.remove(); } }, '더 읽기');
+    body.after(more);
+  }
+}
+
+/// The player's list of what comes next.
+function videoRows(ids, onPick, current) {
   return h('div', { class: 'rows' }, ids.map((id, i) => {
     const v = catalog.videos[id];
     return h('button', { class: 'row' + (i === current ? ' current' : ''), type: 'button', onclick: () => onPick(i) },
-      thumb(id, h('span', { class: 'dur' }, fmtDuration(v.duration))),
+      thumb(id),
       h('div', { class: 'text' },
-        showDates && h('div', { class: 'date' }, fmtDate(v.date)),
-        h('div', { class: 'title' }, v.title)));
+        h('div', { class: 'title' }, plain(v.title)),
+        h('div', { class: 'info' }, fmtLength(v.duration))));
   }));
 }
 
@@ -615,8 +915,10 @@ const player = (() => {
   const hint = $('player-hint'), cover = $('player-cover');
   const titleEl = $('player-title'), infoEl = $('player-info');
   const prevBtn = $('player-prev'), nextBtn = $('player-next'), queueEl = $('player-queue');
+  const navEl = nextBtn.parentNode;
 
   let queue = [];
+  let older = null;        // the day to offer when this one is over
   let index = 0;
   let controller = null;
   let ready = false;
@@ -628,8 +930,10 @@ const player = (() => {
   prevBtn.addEventListener('click', () => step(-1));
   nextBtn.addEventListener('click', () => step(1));
 
-  function play(ids, i) {
+  function play(ids, i, olderDay) {
     queue = ids.slice();
+    older = olderDay || null;
+    navEl.hidden = queue.length < 2;
     index = i;
     if (!state.open) {
       state.open = true;
@@ -663,16 +967,17 @@ const player = (() => {
     const id = queue[index];
     const v = catalog.videos[id] || { title: '', date: '', duration: 0 };
     cover.hidden = true;
-    titleEl.textContent = v.title;
-    infoEl.textContent = [v.date && fmtDate(v.date), fmtDuration(v.duration)].filter(Boolean).join(' · ');
+    titleEl.textContent = plain(v.title);
+    infoEl.textContent = [v.date && fmtDate(v.date), fmtLength(v.duration)].filter(Boolean).join(', ');
     pos.textContent = queue.length > 1 ? `${index + 1} / ${queue.length}` : '';
     prevBtn.disabled = index === 0;
     nextBtn.disabled = index >= queue.length - 1;
     queueEl.textContent = '';
     if (queue.length > 1) {
-      queueEl.append(videoRows(queue, false, (i) => { index = i; show(); }, index));
+      queueEl.append(videoRows(queue, (i) => { index = i; show(); }, index));
       const current = queueEl.querySelector('.current');
-      if (current && current.scrollIntoView) current.scrollIntoView({ block: 'nearest' });
+      // Only the list moves: the title and the buttons above it stay in sight.
+      if (current) queueEl.scrollTop = current.offsetTop;
     }
     if (v.embeddable === false) {
       if (controller) controller.stop();
@@ -714,10 +1019,16 @@ const player = (() => {
     if (index < queue.length - 1) { index++; show(); return; }
     clearHint();
     cover.textContent = '';
-    cover.append(
-      h('p', null, '다 봤어요 🙂'),
+    fill(cover,
+      h('p', null, '다 봤어요'),
+      older && h('p', { class: 'cover-note' }, `지난 행사: ${plain(older.title)}`),
       h('div', { class: 'actions' },
-        h('button', { class: 'btn btn-primary', type: 'button', onclick: () => { index = 0; show(); } }, '↺ 다시 보기'),
+        older && h('button', { class: 'btn btn-primary', type: 'button', onclick: () => {
+          const day = older;
+          afterBack = () => go({ e: day.id });
+          close(true);
+        } }, '지난 행사 보기'),
+        h('button', { class: 'btn ' + (older ? 'btn-soft' : 'btn-primary'), type: 'button', onclick: () => { index = 0; show(); } }, '다시 보기'),
         h('button', { class: 'btn btn-soft', type: 'button', onclick: () => close(true) }, '목록으로')));
     cover.hidden = false;
   }
@@ -728,14 +1039,14 @@ const player = (() => {
       : kind === 'removed' ? '이 영상은 지워졌거나 볼 수 없어요.'
       : '영상을 불러오지 못했어요.';
     cover.textContent = '';
-    cover.append(
+    fill(cover,
       h('p', null, message),
       h('div', { class: 'actions' },
         kind !== 'removed' && h('a', {
           class: 'btn btn-primary', target: '_blank', rel: 'noopener',
           href: 'https://www.youtube.com/watch?v=' + encodeURIComponent(id),
         }, 'YouTube에서 보기'),
-        index < queue.length - 1 && h('button', { class: 'btn btn-soft', type: 'button', onclick: () => step(1) }, '다음 영상 ▶')));
+        index < queue.length - 1 && h('button', { class: 'btn btn-soft', type: 'button', onclick: () => step(1) }, '다음 영상')));
     cover.hidden = false;
   }
 
@@ -760,7 +1071,7 @@ const player = (() => {
 
 function openHelp() {
   const guide = catalog.guide || {};
-  const close = () => sheet.remove();
+  const close = closeSheet;
   const inviteURL = location.origin + location.pathname + location.hash;
 
   const install = standalone
@@ -784,8 +1095,7 @@ function openHelp() {
   };
   const shareBtn = h('button', { class: 'btn btn-soft btn-block', type: 'button', onclick: share }, '가족에게 이 링크 보내기');
 
-  const sheet = h('div', { class: 'sheet', onclick: (e) => { if (e.target === sheet) close(); } },
-    h('div', { class: 'panel', role: 'dialog', 'aria-label': '도움말' },
+  const panel = h('div', { class: 'panel', role: 'dialog', 'aria-label': '도움말' },
       h('h2', null, '도움말'),
       guide.welcome && h('p', null, guide.welcome),
       (guide.help || []).length > 0 && h('ol', null, guide.help.map(t => h('li', null, t))),
@@ -797,8 +1107,8 @@ function openHelp() {
         h('li', null, "공유 앨범에 초대를 받았다면 아이폰 '사진' 앱 → 앨범 → '공유 앨범'에서도 볼 수 있어요. 앨범 주인이 허락하면 사진을 직접 올릴 수도 있어요.")),
       h('div', { class: 'actions' },
         shareBtn,
-        h('button', { class: 'btn btn-primary btn-block', type: 'button', onclick: close }, '닫기'))));
-  document.body.append(sheet);
+        h('button', { class: 'btn btn-primary btn-block', type: 'button', onclick: close }, '닫기')));
+  openSheet(panel);
 }
 
 boot();
